@@ -1,3 +1,5 @@
+"""Zbiory teł do treningu i oceny patcha. Etykiety nie są potrzebne: punktem odniesienia jest predykcja
+modelu dla czystego obrazu."""
 from pathlib import Path
 
 import torchvision.transforms as T
@@ -10,6 +12,10 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 TRAIN_TRANSFORM = T.Compose([T.RandomResizedCrop(224, scale=(0.35, 1.0)), T.RandomHorizontalFlip(), T.ToTensor()])
 # preprocessing jak przy ocenie ResNet-18 (ten sam kadr co w notatniku FGSM i na stronie)
 EVAL_TRANSFORM = T.Compose([T.Resize(256), T.CenterCrop(224), T.ToTensor()])
+
+# układ katalogów tworzony przez scripts/download_data.py
+TRAIN_DIRS = ("coco/train", "places/train")
+VAL_DIRS = {"places": "places/val", "coco": "coco/val"}
 
 
 class ImageDirectory(Dataset):
@@ -28,11 +34,11 @@ class ImageDirectory(Dataset):
         return self.transform(Image.open(self.paths[index]).convert("RGB"))
 
 
-def training_set(imagenette_root: str | Path, extra_dirs: list[str | Path] = ()) -> Dataset:
-    parts = [ImageDirectory(Path(imagenette_root) / "train", TRAIN_TRANSFORM)]
+def training_set(root: str | Path, extra_dirs: list[str | Path] = ()) -> Dataset:
+    parts = [ImageDirectory(Path(root) / d, TRAIN_TRANSFORM) for d in TRAIN_DIRS]
     parts += [ImageDirectory(d, TRAIN_TRANSFORM) for d in extra_dirs]
-    return ConcatDataset(parts) if len(parts) > 1 else parts[0]
+    return ConcatDataset(parts)
 
 
-def validation_set(imagenette_root: str | Path) -> Dataset:
-    return ImageDirectory(Path(imagenette_root) / "val", EVAL_TRANSFORM)
+def validation_sets(root: str | Path) -> dict[str, Dataset]:
+    return {name: ImageDirectory(Path(root) / d, EVAL_TRANSFORM) for name, d in VAL_DIRS.items()}

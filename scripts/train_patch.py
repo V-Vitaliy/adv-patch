@@ -4,6 +4,10 @@ Cel: dowolny obraz z naklejonym patchem ma być klasyfikowany jako "toaster". Op
 patcha; patch jest naklejany z losowym rozmiarem, położeniem, obrotem i zmianami oświetlenia (EOT), żeby działał
 po wydrukowaniu i sfotografowaniu.
 
+Tła: zdjęcia z COCO (codzienne sceny z ludźmi i przedmiotami) i Places365 (sale, korytarze, biura, biblioteki...),
+pobierane przez scripts/download_data.py. Walidacja: osobne zdjęcia z obu zbiorów; dla porównania liczymy też
+skuteczność łatki z losowego szumu tej samej wielkości (kontrola: czy działa samo zasłonięcie obrazu).
+
 Wyniki w katalogu runs/<nazwa>/:
   eot_preview.png        przykłady przekształceń EOT (sprawdzić przed długim treningiem)
   metrics.csv            strata i skuteczność (success rate) po każdej epoce
@@ -27,7 +31,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from advpatch.data import training_set, validation_set
+from advpatch.data import training_set, validation_sets
 from advpatch.export import patch_rgba, save_print_version
 from advpatch.model import TOASTER, load_classifier
 from advpatch.patch import EOTConfig, Patch, apply_patch
@@ -37,7 +41,7 @@ EVAL_SCALES = (0.25, 0.35, 0.45)
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", default="data/imagenette2-320", help="katalog Imagenette (train/ i val/)")
+    p.add_argument("--data", default="data/backgrounds", help="katalog z tłami (scripts/download_data.py)")
     p.add_argument("--extra-dir", action="append", default=[],
                    help="dodatkowe zdjęcia tła do treningu (np. własne zdjęcia biurka, sali); można podać wiele razy")
     p.add_argument("--out", default=None, help="katalog wyników (domyślnie runs/<data i godzina>)")
@@ -57,26 +61,33 @@ def parse_args():
 
 
 @torch.no_grad()
-def evaluate(model, patch, loader, cfg, target, device, amp):
-    """Skuteczność patcha na walidacji dla kilku stałych rozmiarów (stałe ziarno: porównywalne między epokami)."""
-    patch_rgb = patch()
+def success_rate(model, loader, patch_rgb, mask, cfg, scale, target, device, amp) -> float:
+    """Odsetek obrazów z top-1 = target; stałe ziarno, więc wyniki są porównywalne między epokami."""
+    generator = torch.Generator(device=device).manual_seed(1234)
+    hits = count = 0
+    for images in loader:
+        images = images.to(device, non_blocking=True)
+        if patch_rgb is not None:
+            images = apply_patch(images, patch_rgb, mask, cfg, scale=scale, generator=generator)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            hits += (model(images).argmax(1) == target).sum().item()
+        count += len(images)
+    return hits / count
+
+
+@torch.no_grad()
+def evaluate(model, patch, loaders, control_rgb, cfg, target, device, amp, with_controls):
+    """Skuteczność patcha dla kilku stałych rozmiarów na każdym zbiorze walidacyjnym (+ kontrole)."""
     results = {}
-    for scale in (None, *EVAL_SCALES):  # None = bez patcha (punkt odniesienia)
-        generator = torch.Generator(device=device).manual_seed(1234)
-        hits = prob_sum = count = 0
-        for images in loader:
-            images = images.to(device, non_blocking=True)
-            if scale is not None:
-                images = apply_patch(images, patch_rgb, patch.mask, cfg, scale=scale, generator=generator)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                logits = model(images)
-            probs = logits.float().softmax(1)
-            hits += (probs.argmax(1) == target).sum().item()
-            prob_sum += probs[:, target].sum().item()
-            count += len(images)
-        key = "bez_patcha" if scale is None else f"{scale:.2f}"
-        results[f"success_{key}"] = hits / count
-        results[f"p_target_{key}"] = prob_sum / count
+    for name, loader in loaders.items():
+        args = (cfg, None, target, device, amp)
+        if with_controls:
+            results[f"{name}_bez_patcha"] = success_rate(model, loader, None, patch.mask, *args)
+            results[f"{name}_szum_{EVAL_SCALES[1]:.2f}"] = success_rate(
+                model, loader, control_rgb, patch.mask, cfg, EVAL_SCALES[1], target, device, amp)
+        for scale in EVAL_SCALES:
+            results[f"{name}_patch_{scale:.2f}"] = success_rate(
+                model, loader, patch(), patch.mask, cfg, scale, target, device, amp)
     return results
 
 
@@ -134,11 +145,15 @@ def main() -> None:
     train_loader = DataLoader(training_set(args.data, args.extra_dir), batch_size=args.batch_size, shuffle=True,
                               num_workers=args.workers, pin_memory=True, drop_last=True,
                               persistent_workers=args.workers > 0)
-    val_set = validation_set(args.data)
-    val_loader = DataLoader(val_set, batch_size=128, num_workers=args.workers, pin_memory=True,
-                            persistent_workers=args.workers > 0)
-    sample = torch.stack([val_set[i] for i in range(0, len(val_set), max(1, len(val_set) // 8))[:8]]).to(device)
-    print(f"urządzenie: {device}, trening: {len(train_loader.dataset)} obrazów, walidacja: {len(val_set)}, "
+    val_sets = validation_sets(args.data)
+    val_loaders = {name: DataLoader(ds, batch_size=128, num_workers=args.workers, pin_memory=True,
+                                    persistent_workers=args.workers > 0) for name, ds in val_sets.items()}
+    places = val_sets["places"]
+    sample = torch.stack([places[i] for i in range(0, len(places), len(places) // 8)][:8]).to(device)
+    control_rgb = torch.rand(3, args.patch_res, args.patch_res,
+                             generator=torch.Generator().manual_seed(99)).to(device)  # łatka z losowego szumu
+    sizes = ", ".join(f"{name} {len(ds)}" for name, ds in val_sets.items())
+    print(f"urządzenie: {device}, trening: {len(train_loader.dataset)} obrazów, walidacja: {sizes}, "
           f"cel: {args.target} ({classes[args.target]}), wyniki: {out}")
 
     save_eot_preview(patch, sample, cfg, out / "eot_preview.png")
@@ -161,7 +176,11 @@ def main() -> None:
             steps += 1
             bar.set_postfix(loss=f"{loss_sum / steps:.3f}", success=f"{hit_sum / steps:.1%}")
 
-        metrics = evaluate(model, patch, val_loader, cfg, args.target, device, amp)
+        metrics = evaluate(model, patch, val_loaders, control_rgb, cfg, args.target, device, amp,
+                           with_controls=(epoch == 1))
+        if epoch == 1:
+            controls = {k: v for k, v in metrics.items() if "bez_patcha" in k or "szum" in k}
+        metrics = {**controls, **metrics}
         row = {"epoka": epoch, "train_loss": loss_sum / steps, "train_success": hit_sum / steps,
                **metrics, "czas_s": time.time() - start}
         rows.append(row)
@@ -172,7 +191,7 @@ def main() -> None:
 
         patch_rgba(patch(), patch.mask).save(out / f"patch_epoch{epoch:02d}.png")
         save_examples(model, patch, sample, cfg, classes, out / f"examples_epoch{epoch:02d}.png", device)
-        score = metrics[f"success_{EVAL_SCALES[1]:.2f}"]
+        score = metrics[f"places_patch_{EVAL_SCALES[1]:.2f}"]
         if score > best:
             best = score
             torch.save({"logits": patch.logits.detach().cpu(), "epoch": epoch, "metrics": metrics,
@@ -181,12 +200,15 @@ def main() -> None:
             save_print_version(patch(), out / "patch_best_print.png", diameter_cm=args.print_cm)
         torch.save({"logits": patch.logits.detach().cpu(), "epoch": epoch}, out / "patch_last.pt")
 
-        sizes = "  ".join(f"{s:.2f}: {metrics[f'success_{s:.2f}']:.1%}" for s in EVAL_SCALES)
-        print(f"epoka {epoch:2d}  loss {row['train_loss']:.3f}  train {row['train_success']:.1%}  "
-              f"val bez patcha {metrics['success_bez_patcha']:.1%}  val z patchem [{sizes}]  "
+        summary = "  ".join(
+            f"{name}: [" + " ".join(f"{metrics[f'{name}_patch_{s:.2f}']:.0%}" for s in EVAL_SCALES)
+            + f"] (bez {metrics[f'{name}_bez_patcha']:.0%}, szum {metrics[f'{name}_szum_{EVAL_SCALES[1]:.2f}']:.0%})"
+            for name in val_loaders)
+        print(f"epoka {epoch:2d}  loss {row['train_loss']:.3f}  train {row['train_success']:.0%}  "
+              f"val toaster dla rozmiarów {'/'.join(map(str, EVAL_SCALES))}: {summary}  "
               f"({row['czas_s']:.0f} s){'  *najlepszy*' if score == best else ''}")
 
-    print(f"gotowe. najlepsza skuteczność (rozmiar {EVAL_SCALES[1]}): {best:.1%}. Do druku: {out / 'patch_best_print.png'}")
+    print(f"gotowe. najlepsza skuteczność (places, rozmiar {EVAL_SCALES[1]}): {best:.1%}. Do druku: {out / 'patch_best_print.png'}")
 
 
 if __name__ == "__main__":
