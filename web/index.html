@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Czy sieć widzi toster?</title>
+<link rel="icon" href="patch.png">
+<style>
+  :root {
+    --bg: #101114; --card: #1b1d22; --text: #eceef2; --muted: #9aa0ab; --accent: #ff5a36; --ok: #3ddc97;
+    --bar: #3a3f4a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  }
+  main { max-width: 560px; margin: 0 auto; padding: 14px; }
+  h1 { font-size: 1.35rem; margin: 4px 0 2px; }
+  .lead { color: var(--muted); margin: 0 0 12px; font-size: .95rem; }
+  #stage { position: relative; width: 100%; aspect-ratio: 1; background: #000; border-radius: 14px; overflow: hidden; }
+  #view { width: 100%; height: 100%; display: block; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
+    align-items: center; justify-content: center; text-align: center; padding: 24px; background: #000c;
+  }
+  #overlay[hidden] { display: none; }
+  button, select {
+    font: inherit; color: var(--text); background: var(--card); border: 1px solid #333844;
+    border-radius: 10px; padding: 10px 14px;
+  }
+  #start { background: var(--accent); border: none; font-weight: 600; font-size: 1.05rem; padding: 12px 22px; }
+  #start:disabled { opacity: .5; }
+  .progress { width: 70%; height: 6px; background: #333844; border-radius: 3px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  .controls { display: flex; gap: 8px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
+  .controls label { color: var(--muted); font-size: .9rem; }
+  .hint { color: var(--muted); font-size: .85rem; margin: 0 0 10px; }
+  #results { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  #results.single { grid-template-columns: 1fr; }
+  .card { background: var(--card); border-radius: 12px; padding: 10px 12px; border: 2px solid transparent; }
+  .card.toaster { border-color: var(--accent); }
+  .card h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 6px; }
+  .row { margin: 6px 0; }
+  .row .name { font-size: .92rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .name b { font-variant-numeric: tabular-nums; float: right; padding-left: 6px; }
+  .row .bar { height: 6px; background: var(--bar); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .row .bar > div { height: 100%; background: var(--ok); }
+  .row.is-toaster .name { color: var(--accent); font-weight: 700; }
+  .row.is-toaster .bar > div { background: var(--accent); }
+  #status { color: var(--muted); font-size: .8rem; margin-top: 8px; min-height: 1.2em; }
+  details { margin-top: 16px; background: var(--card); border-radius: 12px; padding: 10px 14px; }
+  summary { cursor: pointer; font-weight: 600; }
+  details p { color: #c9cdd5; font-size: .93rem; }
+  a { color: #8ab4ff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Czy sieć neuronowa widzi toster?</h1>
+  <p class="lead">ResNet-18 rozpoznaje obraz z kamery Twojego telefonu. Ta okrągła naklejka sprawia, że wszędzie widzi toster.</p>
+
+  <div id="stage">
+    <canvas id="view" width="640" height="640"></canvas>
+    <div id="overlay">
+      <div id="loadText">Wczytywanie sieci neuronowej (ok. 47 MB)…</div>
+      <div class="progress"><div id="progressBar"></div></div>
+      <button id="start" disabled>Włącz kamerę</button>
+    </div>
+  </div>
+
+  <div class="controls">
+    <label for="mode">Łatka:</label>
+    <select id="mode">
+      <option value="patch">adwersarialna (toster)</option>
+      <option value="noise">losowy szum (kontrola)</option>
+      <option value="off">wyłączona (skieruj kamerę na łatkę z plakatu)</option>
+    </select>
+  </div>
+  <p class="hint">Przesuń łatkę palcem, zmień rozmiar dwoma palcami (na komputerze: kółkiem myszy).
+    Sieć widzi tylko to, co jest w kwadracie.</p>
+
+  <div id="results">
+    <div class="card" id="cardClean"><h2>bez łatki</h2><div class="rows"></div></div>
+    <div class="card" id="cardPatched"><h2>z łatką</h2><div class="rows"></div></div>
+  </div>
+  <div id="status"></div>
+
+  <details>
+    <summary>Jak to działa?</summary>
+    <p>Sieć ResNet-18, wytrenowana na milionie zdjęć ImageNet, działa tu w Twojej przeglądarce i dla każdej
+      klatki ocenia dwa obrazy: ten sam kadr bez łatki i z łatką.</p>
+    <p>Łatki nie narysował człowiek. Wagi sieci były zamrożone, a optymalizowane były tylko piksele łatki:
+      gradient funkcji straty „to jest toster” liczony względem pikseli łatki, przez tysiące kroków, na tysiącach
+      zdjęć sal, korytarzy i biur, z łatką w losowym miejscu, rozmiarze, obrocie i oświetleniu. Wynik to wzór,
+      który dla sieci jest „bardziej tosterem” niż wszystko inne w kadrze.</p>
+    <p>Łatka z losowego szumu tej samej wielkości nic nie zmienia: działa właśnie ten konkretny wzór.
+      Człowiek widzi kolorowe kółko, sieć widzi toster. Sieci neuronowe nie patrzą na świat tak jak my.</p>
+    <p>Na podstawie: T. Brown i in., <a href="https://arxiv.org/abs/1712.09665">Adversarial Patch</a> (2017).
+      Kod: <a href="https://github.com/V-Vitaliy/adv-patch">github.com/V-Vitaliy/adv-patch</a>.</p>
+  </details>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
